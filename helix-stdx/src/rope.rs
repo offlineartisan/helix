@@ -394,15 +394,47 @@ impl<'a> RopeSliceExt<'a> for RopeSlice<'a> {
     }
 
     fn floor_grapheme_boundary(self, mut byte_idx: usize) -> usize {
-        if byte_idx >= self.len_bytes() {
-            return self.len_bytes();
+        let len = self.len_bytes();
+        if byte_idx >= len {
+            return len;
+        }
+        if byte_idx == 0 {
+            return 0;
         }
 
-        byte_idx = self.ceil_char_boundary(byte_idx + 1);
-
         let (mut chunk, mut chunk_byte_idx, _, _) = self.chunk_at_byte(byte_idx);
+        let local_idx = byte_idx - chunk_byte_idx;
+        let bytes = chunk.as_bytes();
+        let after = bytes[local_idx];
 
-        let mut cursor = GraphemeCursor::new(byte_idx, self.len_bytes(), true);
+        // In UAX #29, every ASCII byte is a single scalar value in {Any, CR, LF, Control}.
+        // Between two adjacent ASCII bytes there is a grapheme boundary iff they are not `\r\n`
+        // (GB3/GB4/GB5/GB999). Before `\r`, GB5 also guarantees a boundary regardless of context.
+        if after.is_ascii() {
+            let before = if local_idx > 0 {
+                bytes[local_idx - 1]
+            } else {
+                let prev_chunk = self.chunk_at_byte(byte_idx - 1).0;
+                prev_chunk.as_bytes()[prev_chunk.len() - 1]
+            };
+            if before.is_ascii() {
+                return if before == b'\r' && after == b'\n' {
+                    byte_idx - 1
+                } else {
+                    byte_idx
+                };
+            }
+        }
+
+        // Advance to the end of the char containing `byte_idx` within `chunk` (a UTF-8 scalar
+        // value never spans rope chunks).
+        let mut next_local = local_idx + 1;
+        while next_local < bytes.len() && !is_utf8_char_boundary(bytes[next_local]) {
+            next_local += 1;
+        }
+        byte_idx = chunk_byte_idx + next_local;
+
+        let mut cursor = GraphemeCursor::new(byte_idx, len, true);
 
         loop {
             match cursor.prev_boundary(chunk, chunk_byte_idx) {
@@ -423,23 +455,61 @@ impl<'a> RopeSliceExt<'a> for RopeSlice<'a> {
     }
 
     fn ceil_grapheme_boundary(self, mut byte_idx: usize) -> usize {
-        if byte_idx >= self.len_bytes() {
-            return self.len_bytes();
+        let len = self.len_bytes();
+        if byte_idx >= len {
+            return len;
         }
-
         if byte_idx == 0 {
             return 0;
         }
 
-        byte_idx = self.floor_char_boundary(byte_idx - 1);
-
         let (mut chunk, mut chunk_byte_idx, _, _) = self.chunk_at_byte(byte_idx);
+        let local_idx = byte_idx - chunk_byte_idx;
+        let bytes = chunk.as_bytes();
+        let after = bytes[local_idx];
 
-        let mut cursor = GraphemeCursor::new(byte_idx, self.len_bytes(), true);
+        // Between two ASCII bytes, only `\r\n` suppresses a boundary, and GB4 guarantees a
+        // boundary immediately after `\n`.
+        if after.is_ascii() {
+            let before = if local_idx > 0 {
+                bytes[local_idx - 1]
+            } else {
+                let prev_chunk = self.chunk_at_byte(byte_idx - 1).0;
+                prev_chunk.as_bytes()[prev_chunk.len() - 1]
+            };
+            if before.is_ascii() {
+                return if before == b'\r' && after == b'\n' {
+                    byte_idx + 1
+                } else {
+                    byte_idx
+                };
+            }
+        }
+
+        // Step to the start of the char containing `byte_idx - 1`.
+        if local_idx > 0 {
+            let mut prev_local = local_idx - 1;
+            while !is_utf8_char_boundary(bytes[prev_local]) {
+                prev_local -= 1;
+            }
+            byte_idx = chunk_byte_idx + prev_local;
+        } else {
+            let (prev_chunk, prev_byte_idx, _, _) = self.chunk_at_byte(byte_idx - 1);
+            let prev_bytes = prev_chunk.as_bytes();
+            let mut prev_local = prev_bytes.len() - 1;
+            while !is_utf8_char_boundary(prev_bytes[prev_local]) {
+                prev_local -= 1;
+            }
+            chunk = prev_chunk;
+            chunk_byte_idx = prev_byte_idx;
+            byte_idx = chunk_byte_idx + prev_local;
+        }
+
+        let mut cursor = GraphemeCursor::new(byte_idx, len, true);
 
         loop {
             match cursor.next_boundary(chunk, chunk_byte_idx) {
-                Ok(None) => return self.len_bytes(),
+                Ok(None) => return len,
                 Ok(Some(boundary)) => return boundary,
                 Err(GraphemeIncomplete::NextChunk) => {
                     chunk_byte_idx += chunk.len();
@@ -455,14 +525,37 @@ impl<'a> RopeSliceExt<'a> for RopeSlice<'a> {
     }
 
     fn is_grapheme_boundary(self, byte_idx: usize) -> bool {
-        // The byte must lie on a character boundary to lie on a grapheme cluster boundary.
-        if !self.is_char_boundary(byte_idx) {
-            return false;
+        let len = self.len_bytes();
+        if byte_idx == 0 {
+            return true;
+        }
+        if byte_idx >= len {
+            return byte_idx == len;
         }
 
         let (chunk, chunk_byte_idx, _, _) = self.chunk_at_byte(byte_idx);
+        let local_idx = byte_idx - chunk_byte_idx;
+        let bytes = chunk.as_bytes();
+        let after = bytes[local_idx];
 
-        let mut cursor = GraphemeCursor::new(byte_idx, self.len_bytes(), true);
+        // The byte must lie on a character boundary to lie on a grapheme cluster boundary.
+        if !is_utf8_char_boundary(after) {
+            return false;
+        }
+
+        if after.is_ascii() {
+            let before = if local_idx > 0 {
+                bytes[local_idx - 1]
+            } else {
+                let prev_chunk = self.chunk_at_byte(byte_idx - 1).0;
+                prev_chunk.as_bytes()[prev_chunk.len() - 1]
+            };
+            if before.is_ascii() {
+                return !(before == b'\r' && after == b'\n');
+            }
+        }
+
+        let mut cursor = GraphemeCursor::new(byte_idx, len, true);
 
         loop {
             match cursor.is_boundary(chunk, chunk_byte_idx) {
@@ -492,6 +585,7 @@ impl<'a> RopeSliceExt<'a> for RopeSlice<'a> {
             chunks,
             current_chunk,
             chunk_byte_idx,
+            byte_idx,
             cursor: GraphemeCursor::new(byte_idx, self.len_bytes(), true),
             is_reversed: false,
         }
@@ -507,23 +601,79 @@ impl<'a> RopeSliceExt<'a> for RopeSlice<'a> {
         }
     }
 
-    fn nth_next_grapheme_boundary(self, mut byte_idx: usize, n: usize) -> usize {
+    fn nth_next_grapheme_boundary(self, mut byte_idx: usize, mut n: usize) -> usize {
+        let len = self.len_bytes();
         // Bounds check
-        assert!(byte_idx <= self.len_bytes());
+        assert!(byte_idx <= len);
+        if byte_idx == len {
+            return len;
+        }
 
-        byte_idx = self.floor_char_boundary(byte_idx);
-
-        // Get the chunk with our byte index in it.
+        // Get the chunk with our byte index in it and align to a char boundary within the chunk.
         let (mut chunk, mut chunk_byte_idx, _, _) = self.chunk_at_byte(byte_idx);
+        let mut local_idx = byte_idx - chunk_byte_idx;
+        let init_bytes = chunk.as_bytes();
+        while !is_utf8_char_boundary(init_bytes[local_idx]) {
+            local_idx -= 1;
+        }
+        if n == 0 {
+            return chunk_byte_idx + local_idx;
+        }
 
-        // Set up the grapheme cursor.
-        let mut gc = GraphemeCursor::new(byte_idx, self.len_bytes(), true);
+        // Fast-path runs of ASCII bytes directly on rope chunks.
+        'ascii: loop {
+            let bytes = chunk.as_bytes();
+            while n > 0 && local_idx < bytes.len() {
+                let b0 = bytes[local_idx];
+                if local_idx + 1 < bytes.len() {
+                    let b1 = bytes[local_idx + 1];
+                    if (b0 | b1) >= 0x80 {
+                        break 'ascii;
+                    }
+                    local_idx += 1 + usize::from(b0 == b'\r' && b1 == b'\n');
+                    n -= 1;
+                } else {
+                    if !b0.is_ascii() {
+                        break 'ascii;
+                    }
+                    let next_chunk_start = chunk_byte_idx + bytes.len();
+                    if next_chunk_start == len {
+                        return len;
+                    }
+                    let next_chunk = self.chunk_at_byte(next_chunk_start).0;
+                    let b1 = next_chunk.as_bytes()[0];
+                    if !b1.is_ascii() {
+                        break 'ascii;
+                    }
+                    chunk = next_chunk;
+                    chunk_byte_idx = next_chunk_start;
+                    local_idx = usize::from(b0 == b'\r' && b1 == b'\n');
+                    n -= 1;
+                    continue 'ascii;
+                }
+            }
+            if n == 0 {
+                return chunk_byte_idx + local_idx;
+            }
+            let next_chunk_start = chunk_byte_idx + bytes.len();
+            if next_chunk_start == len {
+                return len;
+            }
+            chunk = self.chunk_at_byte(next_chunk_start).0;
+            chunk_byte_idx = next_chunk_start;
+            local_idx = 0;
+        }
 
-        // Find the nth next grapheme cluster boundary.
+        byte_idx = chunk_byte_idx + local_idx;
+
+        // Set up the grapheme cursor for the non-ASCII fallback.
+        let mut gc = GraphemeCursor::new(byte_idx, len, true);
+
+        // Find the remaining nth next grapheme cluster boundary.
         for _ in 0..n {
             loop {
                 match gc.next_boundary(chunk, chunk_byte_idx) {
-                    Ok(None) => return self.len_bytes(),
+                    Ok(None) => return len,
                     Ok(Some(boundary)) => {
                         byte_idx = boundary;
                         break;
@@ -545,17 +695,75 @@ impl<'a> RopeSliceExt<'a> for RopeSlice<'a> {
         byte_idx
     }
 
-    fn nth_prev_grapheme_boundary(self, mut byte_idx: usize, n: usize) -> usize {
+    fn nth_prev_grapheme_boundary(self, mut byte_idx: usize, mut n: usize) -> usize {
+        let len = self.len_bytes();
         // Bounds check
-        assert!(byte_idx <= self.len_bytes());
+        assert!(byte_idx <= len);
+        if byte_idx == 0 {
+            return 0;
+        }
 
-        byte_idx = self.ceil_char_boundary(byte_idx);
-
-        // Get the chunk with our byte index in it.
+        // Get the chunk with our byte index in it and align to a char boundary within the chunk.
         let (mut chunk, mut chunk_byte_idx, _, _) = self.chunk_at_byte(byte_idx);
+        let mut local_idx = byte_idx - chunk_byte_idx;
+        let init_bytes = chunk.as_bytes();
+        while local_idx < init_bytes.len() && !is_utf8_char_boundary(init_bytes[local_idx]) {
+            local_idx += 1;
+        }
+        if n == 0 {
+            return chunk_byte_idx + local_idx;
+        }
 
-        // Set up the grapheme cursor.
-        let mut gc = GraphemeCursor::new(byte_idx, self.len_bytes(), true);
+        // Fast-path runs of ASCII bytes directly on rope chunks.
+        'ascii: loop {
+            if local_idx == 0 {
+                if chunk_byte_idx == 0 {
+                    return 0;
+                }
+                let (prev_chunk, prev_start, _, _) = self.chunk_at_byte(chunk_byte_idx - 1);
+                chunk = prev_chunk;
+                chunk_byte_idx = prev_start;
+                local_idx = chunk.len();
+            }
+            let bytes = chunk.as_bytes();
+            while n > 0 && local_idx > 0 {
+                if local_idx >= 2 {
+                    let b_prev = bytes[local_idx - 1];
+                    let b_prev2 = bytes[local_idx - 2];
+                    if (b_prev | b_prev2) >= 0x80 {
+                        break 'ascii;
+                    }
+                    local_idx -= 1 + usize::from(b_prev2 == b'\r' && b_prev == b'\n');
+                    n -= 1;
+                } else {
+                    let b_prev = bytes[0];
+                    if !b_prev.is_ascii() {
+                        break 'ascii;
+                    }
+                    if chunk_byte_idx == 0 {
+                        return 0;
+                    }
+                    let (prev_chunk, prev_start, _, _) = self.chunk_at_byte(chunk_byte_idx - 1);
+                    let b_prev2 = prev_chunk.as_bytes()[prev_chunk.len() - 1];
+                    if !b_prev2.is_ascii() {
+                        break 'ascii;
+                    }
+                    chunk = prev_chunk;
+                    chunk_byte_idx = prev_start;
+                    local_idx = chunk.len() - usize::from(b_prev2 == b'\r' && b_prev == b'\n');
+                    n -= 1;
+                    continue 'ascii;
+                }
+            }
+            if n == 0 {
+                return chunk_byte_idx + local_idx;
+            }
+        }
+
+        byte_idx = chunk_byte_idx + local_idx;
+
+        // Set up the grapheme cursor for the non-ASCII fallback.
+        let mut gc = GraphemeCursor::new(byte_idx, len, true);
 
         for _ in 0..n {
             loop {
@@ -602,6 +810,8 @@ pub struct RopeGraphemes<'a> {
     current_chunk: &'a str,
     /// Byte index of the start of the current chunk.
     chunk_byte_idx: usize,
+    /// Current cursor byte index in `text`.
+    byte_idx: usize,
     cursor: GraphemeCursor,
     is_reversed: bool,
 }
@@ -613,6 +823,7 @@ impl fmt::Debug for RopeGraphemes<'_> {
             .field("chunks", &self.chunks)
             .field("current_chunk", &self.current_chunk)
             .field("chunk_byte_idx", &self.chunk_byte_idx)
+            .field("byte_idx", &self.byte_idx)
             // .field("cursor", &self.cursor)
             .field("is_reversed", &self.is_reversed)
             .finish()
@@ -620,6 +831,7 @@ impl fmt::Debug for RopeGraphemes<'_> {
 }
 
 impl<'a> RopeGraphemes<'a> {
+    #[inline]
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<RopeSlice<'a>> {
         if self.is_reversed {
@@ -629,6 +841,7 @@ impl<'a> RopeGraphemes<'a> {
         }
     }
 
+    #[inline]
     pub fn prev(&mut self) -> Option<RopeSlice<'a>> {
         if self.is_reversed {
             self.next_impl()
@@ -647,8 +860,32 @@ impl<'a> RopeGraphemes<'a> {
         self
     }
 
+    #[inline]
     fn next_impl(&mut self) -> Option<RopeSlice<'a>> {
-        let a = self.cursor.cur_cursor();
+        let a = self.byte_idx;
+        if let Some(local) = a.checked_sub(self.chunk_byte_idx) {
+            let bytes = self.current_chunk.as_bytes();
+            if local + 1 < bytes.len() {
+                let b0 = bytes[local];
+                let b1 = bytes[local + 1];
+                if (b0 | b1) < 0x80 {
+                    if b0 == b'\r' && b1 == b'\n' {
+                        self.byte_idx = a + 2;
+                        return Some((&self.current_chunk[local..local + 2]).into());
+                    }
+                    self.byte_idx = a + 1;
+                    return Some((&self.current_chunk[local..local + 1]).into());
+                }
+            }
+        }
+        self.next_slow()
+    }
+
+    fn next_slow(&mut self) -> Option<RopeSlice<'a>> {
+        let a = self.byte_idx;
+        if self.cursor.cur_cursor() != a {
+            self.cursor.set_cursor(a);
+        }
         let b;
         loop {
             match self
@@ -671,6 +908,7 @@ impl<'a> RopeGraphemes<'a> {
                 _ => unreachable!(),
             }
         }
+        self.byte_idx = b;
 
         if a < self.chunk_byte_idx {
             Some(self.text.byte_slice(a..b))
@@ -681,8 +919,32 @@ impl<'a> RopeGraphemes<'a> {
         }
     }
 
+    #[inline]
     fn prev_impl(&mut self) -> Option<RopeSlice<'a>> {
-        let a = self.cursor.cur_cursor();
+        let a = self.byte_idx;
+        if let Some(local) = a.checked_sub(self.chunk_byte_idx) {
+            let bytes = self.current_chunk.as_bytes();
+            if local >= 2 && local <= bytes.len() {
+                let b_prev = bytes[local - 1];
+                let b_prev2 = bytes[local - 2];
+                if (b_prev | b_prev2) < 0x80 {
+                    if b_prev2 == b'\r' && b_prev == b'\n' {
+                        self.byte_idx = a - 2;
+                        return Some((&self.current_chunk[local - 2..local]).into());
+                    }
+                    self.byte_idx = a - 1;
+                    return Some((&self.current_chunk[local - 1..local]).into());
+                }
+            }
+        }
+        self.prev_slow()
+    }
+
+    fn prev_slow(&mut self) -> Option<RopeSlice<'a>> {
+        let a = self.byte_idx;
+        if self.cursor.cur_cursor() != a {
+            self.cursor.set_cursor(a);
+        }
         let b;
         loop {
             match self
@@ -705,6 +967,7 @@ impl<'a> RopeGraphemes<'a> {
                 _ => unreachable!(),
             }
         }
+        self.byte_idx = b;
 
         if a >= self.chunk_byte_idx + self.current_chunk.len() {
             Some(self.text.byte_slice(b..a))
@@ -719,6 +982,7 @@ impl<'a> RopeGraphemes<'a> {
 impl<'a> Iterator for RopeGraphemes<'a> {
     type Item = RopeSlice<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         RopeGraphemes::next(self)
     }
@@ -737,6 +1001,7 @@ pub struct RopeGraphemeIndices<'a> {
 }
 
 impl<'a> RopeGraphemeIndices<'a> {
+    #[inline]
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<(usize, RopeSlice<'a>)> {
         if self.is_reversed {
@@ -746,6 +1011,7 @@ impl<'a> RopeGraphemeIndices<'a> {
         }
     }
 
+    #[inline]
     pub fn prev(&mut self) -> Option<(usize, RopeSlice<'a>)> {
         if self.is_reversed {
             self.next_impl()
@@ -764,6 +1030,7 @@ impl<'a> RopeGraphemeIndices<'a> {
         self
     }
 
+    #[inline]
     fn next_impl(&mut self) -> Option<(usize, RopeSlice<'a>)> {
         let slice = self.iter.next()?;
         let idx = self.front_offset;
@@ -771,6 +1038,7 @@ impl<'a> RopeGraphemeIndices<'a> {
         Some((idx, slice))
     }
 
+    #[inline]
     fn prev_impl(&mut self) -> Option<(usize, RopeSlice<'a>)> {
         let slice = self.iter.prev()?;
         self.front_offset -= slice.len_bytes();
@@ -781,6 +1049,7 @@ impl<'a> RopeGraphemeIndices<'a> {
 impl<'a> Iterator for RopeGraphemeIndices<'a> {
     type Item = (usize, RopeSlice<'a>);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         RopeGraphemeIndices::next(self)
     }
@@ -788,9 +1057,192 @@ impl<'a> Iterator for RopeGraphemeIndices<'a> {
 
 #[cfg(test)]
 mod tests {
-    use ropey::RopeSlice;
+    use ropey::{Rope, RopeSlice};
+    use unicode_segmentation::UnicodeSegmentation;
 
     use crate::rope::RopeSliceExt;
+
+    /// Checks every grapheme boundary and iterator method on `slice` against `unicode_segmentation`
+    /// over the contiguous text for every byte index in `range`.
+    fn assert_grapheme_parity(slice: RopeSlice, check_range: std::ops::RangeInclusive<usize>) {
+        let text = slice.to_string();
+        let mut boundaries: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+        if boundaries.is_empty() {
+            boundaries.push(0);
+        } else if *boundaries.last().unwrap() != text.len() {
+            boundaries.push(text.len());
+        }
+
+        let ref_fwd: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
+        let got_fwd: Vec<(usize, String)> = slice
+            .grapheme_indices()
+            .map(|(i, g)| (i, g.to_string()))
+            .collect();
+        assert_eq!(
+            got_fwd
+                .iter()
+                .map(|(i, s)| (*i, s.as_str()))
+                .collect::<Vec<_>>(),
+            ref_fwd
+        );
+
+        let mut ref_rev = ref_fwd.clone();
+        ref_rev.reverse();
+        let got_rev: Vec<(usize, String)> = slice
+            .grapheme_indices_at(slice.len_bytes())
+            .reversed()
+            .map(|(i, g)| (i, g.to_string()))
+            .collect();
+        assert_eq!(
+            got_rev
+                .iter()
+                .map(|(i, s)| (*i, s.as_str()))
+                .collect::<Vec<_>>(),
+            ref_rev
+        );
+
+        for b in check_range {
+            let expected_is = boundaries.binary_search(&b).is_ok();
+            assert_eq!(
+                slice.is_grapheme_boundary(b),
+                expected_is,
+                "is_grapheme_boundary({b})"
+            );
+
+            let expected_floor = if b >= text.len() {
+                text.len()
+            } else {
+                match boundaries.binary_search(&b) {
+                    Ok(i) => boundaries[i],
+                    Err(i) => boundaries[i - 1],
+                }
+            };
+            assert_eq!(
+                slice.floor_grapheme_boundary(b),
+                expected_floor,
+                "floor_grapheme_boundary({b})"
+            );
+
+            let expected_ceil = if b >= text.len() {
+                text.len()
+            } else {
+                match boundaries.binary_search(&b) {
+                    Ok(i) => boundaries[i],
+                    Err(i) => boundaries[i],
+                }
+            };
+            assert_eq!(
+                slice.ceil_grapheme_boundary(b),
+                expected_ceil,
+                "ceil_grapheme_boundary({b})"
+            );
+
+            if b <= text.len() {
+                let fb = slice.floor_char_boundary(b);
+                let cb = slice.ceil_char_boundary(b);
+                for n in [0usize, 1, 2, 5, 64] {
+                    let expected_next = if n == 0 {
+                        fb
+                    } else {
+                        let pos = boundaries.partition_point(|&x| x <= fb);
+                        boundaries.get(pos + n - 1).copied().unwrap_or(text.len())
+                    };
+                    assert_eq!(
+                        slice.nth_next_grapheme_boundary(b, n),
+                        expected_next,
+                        "nth_next_grapheme_boundary({b}, {n})"
+                    );
+
+                    let expected_prev = if n == 0 {
+                        cb
+                    } else {
+                        let pos = boundaries.partition_point(|&x| x < cb);
+                        if pos < n {
+                            0
+                        } else {
+                            boundaries[pos - n]
+                        }
+                    };
+                    assert_eq!(
+                        slice.nth_prev_grapheme_boundary(b, n),
+                        expected_prev,
+                        "nth_prev_grapheme_boundary({b}, {n})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grapheme_ascii_and_unicode_edge_cases() {
+        let cases = [
+            "",
+            "a",
+            "\r",
+            "\n",
+            "\r\n",
+            "ascii",
+            "a\r\nb\r\r\nc\n\rd",
+            "\x00\x01\t\n\r\r\n\x1f \x7e\x7f",
+            "\x00\u{0301}\n\u{0301}\r\u{0301}\r\n\u{0301}\x7f\u{0301}a\u{0301}",
+            "\u{0600}a\u{0600}b\u{0600}\r\n\u{0600}\n\u{0600}\x00",
+            "a\u{0301}\u{0308}b\u{200d}🏴‍☠️c🇺🇸🇺🇸🇺🇸dक\u{094d}षe",
+        ];
+        for text in cases {
+            let rope = Rope::from_str(text);
+            let slice = rope.slice(..);
+            assert_grapheme_parity(slice, 0..=text.len() + 2);
+
+            // Check alternating next/prev on RopeGraphemes.
+            if !text.is_empty() {
+                let mut iter = slice.graphemes();
+                let mut seen = Vec::new();
+                for _ in 0..4 {
+                    if let Some(g) = iter.next() {
+                        seen.push(g.to_string());
+                    }
+                }
+                let mut back = Vec::new();
+                for _ in 0..seen.len() {
+                    if let Some(g) = iter.prev() {
+                        back.push(g.to_string());
+                    }
+                }
+                back.reverse();
+                assert_eq!(seen, back);
+            }
+        }
+    }
+
+    #[test]
+    fn grapheme_multi_chunk_seams() {
+        // Place ASCII, CRLF, combining mark, and Prepend sequences across real rope chunk seams.
+        let base = Rope::from_str(&"a".repeat(2048));
+        let seam = base.chunks().next().unwrap().len();
+        assert!(seam < base.len_bytes(), "expected multi-chunk rope");
+
+        for payload in ["xy", "\r\n", "a\u{0301}", "\u{0600}a", "🏴‍☠️"] {
+            for shift in 0..=payload.len() {
+                let prefix_len = seam.saturating_sub(shift);
+                let mut text = "a".repeat(prefix_len);
+                text.push_str(payload);
+                text.push_str(&"b".repeat(1200));
+                let rope = Rope::from_str(&text);
+                let lo = prefix_len.saturating_sub(6);
+                let hi = (prefix_len + payload.len() + 6).min(text.len());
+                assert_grapheme_parity(rope.slice(..), lo..=hi);
+            }
+        }
+
+        // Force a `\r` | `\n` split directly on a chunk boundary via targeted insertion.
+        let mut split_crlf = Rope::from_str(&"a".repeat(2048));
+        let s = split_crlf.chunks().next().unwrap().len();
+        split_crlf.remove(s - 1..s + 1);
+        split_crlf.insert(s - 1, "\r\n");
+        let lo = s.saturating_sub(6);
+        let hi = (s + 6).min(split_crlf.len_bytes());
+        assert_grapheme_parity(split_crlf.slice(..), lo..=hi);
+    }
 
     #[test]
     fn starts_with() {
